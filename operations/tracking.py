@@ -14,7 +14,7 @@ UTM_LIMITS = {"utm_source": 40, "utm_medium": 40, "utm_campaign": 100, "utm_cont
 SEARCH_ENGINES = ("google.", "bing.", "duckduckgo.", "yahoo.", "ecosia.")
 _context = contextvars.ContextVar("analytics_context", default=None)
 STARTED_KEY = "analytics_started"
-UNTRACKED_PREFIXES = ("/admin/", "/api/", "/static/", "/media/")
+UNTRACKED_PREFIXES = ("/admin/", "/api/", "/static/", "/media/", "/payments/webhook/")
 
 
 def current_context() -> dict | None:
@@ -102,6 +102,8 @@ class AnalyticsMiddleware:
 
     def _build(self, request):
         try:
+            if request.path.startswith(UNTRACKED_PREFIXES) and request.session.session_key is None:
+                return None # cookieless API/webhook/static call: don't open a session just for analytics
             sid = request.session.get(SESSION_KEY)
             is_new = sid is None
             if is_new:
