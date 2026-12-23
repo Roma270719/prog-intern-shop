@@ -339,6 +339,12 @@ def _lock_stock(items):
     )
 
 
+def _items_in_lock_order(order):
+    """An order's lines in the same (variant, warehouse) order checkout locks stock in, so that cancelling or
+    shipping an order can never deadlock with a checkout or with each other."""
+    return sorted(order.items.all(), key=lambda item: (item.variant_id, item.warehouse_id or order.warehouse_id))
+
+
 def allocate(items):
     """Decide which warehouse ships each line.
 
@@ -633,7 +639,7 @@ def transition(order, new_status, note="", shipments=None):
         )
 
     if new_status == "CANCELLED":
-        for item in order.items.all():
+        for item in _items_in_lock_order(order):
             release(
                 item.variant_id,
                 item.warehouse_id or order.warehouse_id,
@@ -651,7 +657,7 @@ def transition(order, new_status, note="", shipments=None):
             )
 
     if new_status == "SHIPPED":
-        for item in order.items.all():
+        for item in _items_in_lock_order(order):
             ship(
                 item.variant_id,
                 item.warehouse_id or order.warehouse_id,
