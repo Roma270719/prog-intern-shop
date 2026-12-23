@@ -323,6 +323,22 @@ def get_or_create_guest_user(email, name=""):
 # Stock allocation across warehouses
 # ---------------------------------------------------------------------------
 
+
+def _lock_stock(items):
+    """Lock every stock row the cart could draw from, always in (variant, warehouse) order.
+
+    Planning on rows we already hold means the plan cannot go stale before reserve(), and a fixed lock order
+    means two checkouts can never wait for each other's rows (deadlock).
+    """
+    variant_ids = sorted({item.variant_id for item in items})
+    list(
+        Inventory.objects.select_for_update(of=("self",))
+        .filter(variant_id__in=variant_ids, warehouse__active=True)
+        .order_by("variant_id", "warehouse_id")
+        .values_list("id", flat=True)
+    )
+
+
 def allocate(items):
     """Decide which warehouse ships each line.
 
@@ -447,6 +463,7 @@ def checkout(cart, shipping=None):
 
     tax = tax.quantize(Decimal("0.01"))
 
+    _lock_stock(items)
     plan = allocate(items)
     primary_warehouse = Counter(
         warehouse for _, warehouse, _ in plan
