@@ -1,17 +1,20 @@
 """Concurrent checkouts of the last units. Needs PostgreSQL: on SQLite select_for_update() does nothing."""
 import threading
+from decimal import Decimal
+from functools import partial
 from unittest import mock
 
 import pytest
 from django.contrib.auth.models import User
 from django.db import connection
 from django.db.models import Sum
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from catalog.models import Brand, Category, Product, ProductVariant
 from operations.models import Inventory, Warehouse
 from sales import services
-from sales.models import Cart, Order, OrderItem
+from sales.models import Cart, Discount, Order, OrderItem
 
 pytestmark = [
     pytest.mark.postgres,
@@ -58,15 +61,15 @@ def _rendezvous(parties):
     return wait
 
 
-def _checkout_all(carts):
-    """Check out every cart in its own thread, all at once. Each result is "ok", "rejected" or the exception."""
-    start = _rendezvous(len(carts))
-    results = [None] * len(carts)
+def _run_all(*actions):
+    """Run every action in its own thread, all at once. Each result is "ok", "rejected" or the exception."""
+    start = _rendezvous(len(actions))
+    results = [None] * len(actions)
 
-    def run(i, cart):
+    def run(i, action):
         try:
             start()
-            services.checkout(cart, shipping=SHIPPING)
+            action()
             results[i] = "ok"
         except ValidationError:
             results[i] = "rejected"
@@ -75,12 +78,17 @@ def _checkout_all(carts):
         finally:
             connection.close()  # each thread opened its own connection
 
-    threads = [threading.Thread(target=run, args=(i, cart)) for i, cart in enumerate(carts)]
+    threads = [threading.Thread(target=run, args=(i, action)) for i, action in enumerate(actions)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=60)
     return results
+
+
+def _checkout_all(carts):
+    """Check out every cart at once."""
+    return _run_all(*(partial(services.checkout, cart, shipping=SHIPPING) for cart in carts))
 
 
 def _assert_stock_consistent():
@@ -141,3 +149,37 @@ def test_carts_with_the_same_items_in_opposite_order_do_not_deadlock():
 
     assert results == ["ok", "ok"], results
     _assert_stock_consistent()
+
+
+def test_cancelling_and_checking_out_with_one_discount_code_do_not_deadlock():
+    variant = _variant("CODE", {"MAD": 5})
+    now = timezone.now()
+    discount = Discount.objects.create(
+        code="TEST10", kind=Discount.Kind.PERCENT, value=Decimal("10"),
+        starts_at=now - timezone.timedelta(days=1), ends_at=now + timezone.timedelta(days=1))
+    first, second = _cart(0, (variant, 1)), _cart(1, (variant, 1))
+    for cart in (first, second):
+        cart.discount = discount
+        cart.save()
+    order = services.checkout(first, shipping=SHIPPING)
+    real_release, real_lock_stock = services.release, services._lock_stock
+    meet = _rendezvous(2)
+
+    def release_then_meet(*args, **kwargs):
+        row = real_release(*args, **kwargs)
+        meet()  # the cancellation now holds the stock row
+        return row
+
+    def meet_then_lock_stock(items):
+        meet()  # the checkout now holds the discount row
+        real_lock_stock(items)
+
+    with mock.patch("sales.services.release", side_effect=release_then_meet), \
+            mock.patch("sales.services._lock_stock", side_effect=meet_then_lock_stock):
+        results = _run_all(partial(services.transition, order, "CANCELLED"),
+                           partial(services.checkout, second, shipping=SHIPPING))
+
+    assert results == ["ok", "ok"], results
+    discount.refresh_from_db()
+    assert discount.times_used == 1  # one use returned by the cancellation, one taken by the new order
+    assert Inventory.objects.get(variant=variant).reserved == 1
