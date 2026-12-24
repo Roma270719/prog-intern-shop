@@ -1,5 +1,6 @@
 """Concurrent checkouts of the last units. Needs PostgreSQL: on SQLite select_for_update() does nothing."""
 import threading
+import time
 from decimal import Decimal
 from functools import partial
 from unittest import mock
@@ -183,3 +184,44 @@ def test_cancelling_and_checking_out_with_one_discount_code_do_not_deadlock():
     discount.refresh_from_db()
     assert discount.times_used == 1  # one use returned by the cancellation, one taken by the new order
     assert Inventory.objects.get(variant=variant).reserved == 1
+
+
+def _wait_until_blocked():
+    """Wait until some PostgreSQL session is queued behind a lock."""
+    deadline = time.monotonic() + WAIT
+    with connection.cursor() as cursor:
+        while time.monotonic() < deadline:
+            cursor.execute("SELECT count(*) FROM pg_locks WHERE NOT granted")
+            if cursor.fetchone()[0]:
+                return
+            time.sleep(0.05)
+
+
+def test_expiring_several_orders_does_not_deadlock_with_a_checkout():
+    beans_x = _variant("BEANX", {"MAD": 5})
+    beans_y = _variant("BEANY", {"MAD": 5})
+    # The order holding Y expires first, so the job releases stock against checkout's X -> Y lock order.
+    for n, variant, days_old in [(0, beans_y, 2), (1, beans_x, 3)]:
+        order = services.checkout(_cart(n, (variant, 1)), shipping=SHIPPING)
+        Order.objects.filter(pk=order.pk).update(created_at=timezone.now() - timezone.timedelta(days=days_old))
+    cart = _cart(2, (beans_x, 1), (beans_y, 1))
+    real_release = services.release
+    holding = threading.Event()
+
+    def release_then_wait_for_the_buyer(*args, **kwargs):
+        row = real_release(*args, **kwargs)
+        if not holding.is_set():
+            holding.set()
+            _wait_until_blocked()  # the buyer now holds X and is waiting for Y
+        return row
+
+    def buy():
+        holding.wait(timeout=WAIT)
+        services.checkout(cart, shipping=SHIPPING)
+
+    with mock.patch("sales.services.release", side_effect=release_then_wait_for_the_buyer):
+        results = _run_all(partial(services.expire_unpaid_orders, 24), buy)
+
+    assert results == ["ok", "ok"], results
+    assert Order.objects.filter(status="CANCELLED").count() == 2
+    assert [row.reserved for row in Inventory.objects.order_by("variant_id")] == [1, 1]
