@@ -639,6 +639,15 @@ def transition(order, new_status, note="", shipments=None):
         )
 
     if new_status == "CANCELLED":
+        # A cancellation restores the campaign quota consumed by this order.
+        # The redemption row remains as historical evidence that the code
+        # was actually used by this order.
+        # Checkout locks the discount row before any stock row, so take them in the same order here.
+        if order.discount_id and order.discount_amount > 0:
+            Discount.objects.filter(pk=order.discount_id).update(
+                times_used=F("times_used") - 1
+            )
+
         for item in _items_in_lock_order(order):
             release(
                 item.variant_id,
@@ -646,14 +655,6 @@ def transition(order, new_status, note="", shipments=None):
                 item.quantity,
                 "ORDER_CANCEL",
                 str(order.id),
-            )
-
-        # A cancellation restores the campaign quota consumed by this order.
-        # The redemption row remains as historical evidence that the code
-        # was actually used by this order.
-        if order.discount_id and order.discount_amount > 0:
-            Discount.objects.filter(pk=order.discount_id).update(
-                times_used=F("times_used") - 1
             )
 
     if new_status == "SHIPPED":
