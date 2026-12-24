@@ -1,8 +1,13 @@
+from unittest import mock
+
 import pytest
+from rest_framework.exceptions import ValidationError
+
 from catalog.models import Brand,Category,Product,ProductVariant
 from operations.models import Warehouse,Inventory,InventoryMovement
 from operations.services import reserve,release,ship
-from rest_framework.exceptions import ValidationError
+from sales import services
+from sales.models import Cart
 
 @pytest.fixture
 def stock(db):
@@ -16,10 +21,6 @@ def test_cannot_oversell(stock):
     with pytest.raises(ValidationError): reserve(stock.variant_id,stock.warehouse_id,11,"TEST","1")
 
 def test_cancel_and_ship_touch_stock_in_checkout_lock_order(catalog, customer):
-    from unittest import mock
-    from sales import services
-    from sales.models import Cart
-
     x = ProductVariant.objects.get(sku="P1-STD")
     y = ProductVariant.objects.get(sku="P3-STD")
     first, second = sorted([x, y], key=lambda v: v.id)
