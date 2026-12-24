@@ -752,12 +752,21 @@ def confirm_payment(reference, status, message=""):
     return payment
 
 
-@transaction.atomic
 def expire_unpaid_orders(max_age_hours):
-    """Cancel orders that stayed PENDING_PAYMENT for too long so their reserved stock returns to the shelf."""
+    """Cancel orders that stayed PENDING_PAYMENT for too long so their reserved stock returns to the shelf.
+
+    Each order is cancelled in its own transaction. One shared transaction would keep the stock rows of every
+    cancelled order locked, breaking the (variant, warehouse) lock order and deadlocking with checkouts.
+    """
     cutoff = timezone.now() - timezone.timedelta(hours=max_age_hours)
+    stale = Order.objects.filter(status="PENDING_PAYMENT", created_at__lt=cutoff)
     expired = 0
-    for order in Order.objects.filter(status="PENDING_PAYMENT", created_at__lt=cutoff).select_for_update():
-        transition(order, "CANCELLED", note=f"Payment not received within {max_age_hours}h")
-        expired += 1
+    for order_id in list(stale.order_by("id").values_list("id", flat=True)):
+        with transaction.atomic():
+            # Re-check under the lock: the order may have been paid or cancelled since the list was read.
+            order = stale.select_for_update().filter(pk=order_id).first()
+            if order is None:
+                continue
+            transition(order, "CANCELLED", note=f"Payment not received within {max_age_hours}h")
+            expired += 1
     return expired
